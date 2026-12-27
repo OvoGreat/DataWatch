@@ -2,6 +2,7 @@ package com.ovogreat.datawatch
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.TimePickerDialog
 import android.text.InputType
 import android.app.AppOpsManager
 import android.app.usage.NetworkStats
@@ -113,10 +114,12 @@ class MainActivity : Activity() {
         }
         plan = label(15f, ink).apply {
             background = rounded(card)
-            text = "Tap to set a data plan"
+            visibility = View.GONE
             setOnClickListener { editPlan() }
         }
         val list = ListView(this).apply {
+            setPadding(0, 0, 0, dp(80))
+            clipToPadding = false
             background = rounded(card)
             clipToOutline = true
         }
@@ -145,9 +148,8 @@ class MainActivity : Activity() {
             addView(dayButton("Next", -1))
         }
         dayLabel.text = dayName()
-        setContentView(LinearLayout(this).apply {
+        val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            fitsSystemWindows = true
             setBackgroundColor(page)
             setPadding(dp(16), 0, dp(16), dp(16))
             addView(title)
@@ -155,6 +157,27 @@ class MainActivity : Activity() {
                 addView(view, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) })
             }
             addView(list, LinearLayout.LayoutParams(-1, 0, 1f))
+        }
+        val add = TextView(this).apply {
+            text = "+"
+            textSize = 32f
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            contentDescription = "Set a data plan"
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.parseColor("#007AFF"))
+            }
+            elevation = dp(6).toFloat()
+            setOnClickListener { editPlan() }
+        }
+        setContentView(FrameLayout(this).apply {
+            fitsSystemWindows = true
+            setBackgroundColor(page)
+            addView(content, FrameLayout.LayoutParams(-1, -1))
+            addView(add, FrameLayout.LayoutParams(dp(60), dp(60), Gravity.BOTTOM or Gravity.END).apply {
+                setMargins(0, 0, dp(24), dp(24))
+            })
         })
     }
 
@@ -204,58 +227,87 @@ class MainActivity : Activity() {
     private fun dayText(time: Long) = DateFormat.format("EEE, d MMM", time).toString()
 
     private fun readPlan(): List<Pair<String, Long>> {
-        val first = prefs.getLong("start", 0L)
-        val length = prefs.getInt("days", 0)
-        if (length == 0) return listOf()
-        return (89 downTo 0).filter { dayStart(it) >= first }.take(length).map { back ->
-            val end = if (back == 0) System.currentTimeMillis() else dayStart(back - 1)
-            dayText(dayStart(back)) to usage(dayStart(back), end).values.sum()
+        val now = System.currentTimeMillis()
+        return AlertJob.windows(prefs).filter { it.first < now }.map { (from, to) ->
+            dayText(from) to usage(from, minOf(to, now)).values.sum()
         }
+    }
+
+    private fun clock(minutes: Int): String {
+        val time = Calendar.getInstance().apply {
+            set(Calendar.HOUR_OF_DAY, minutes / 60)
+            set(Calendar.MINUTE, minutes % 60)
+        }
+        return DateFormat.getTimeFormat(this).format(time.time)
     }
 
     private fun showPlan() {
         val limit = prefs.getInt("mb", 0) * 1_000_000L
-        if (limit == 0L) {
-            plan.text = "Tap to set a data plan"
-            plan.setTextColor(ink)
-            return
-        }
+        plan.visibility = if (limit == 0L) View.GONE else View.VISIBLE
+        if (limit == 0L) return
         val used = planDays.sumOf { it.second }
-        val start = prefs.getLong("start", 0L)
-        val ended = System.currentTimeMillis() >= AlertJob.planEnd(start, prefs.getInt("days", 1))
-        val daysLeft = (prefs.getInt("days", 1) - planDays.size + 1).coerceAtLeast(1)
+        val now = System.currentTimeMillis()
+        val daysLeft = AlertJob.windows(prefs).count { it.second > now }
         val left = when {
             used > limit -> "${size(used - limit)} over your plan"
-            ended -> "Plan period ended with ${size(limit - used)} unused"
+            daysLeft == 0 -> "Plan period ended with ${size(limit - used)} unused"
             daysLeft > 1 -> "${size(limit - used)} left, about ${size((limit - used) / daysLeft)} a day"
-            else -> "${size(limit - used)} left for today"
+            else -> "${size(limit - used)} left"
         }
-        val length = prefs.getInt("days", 1)
+        val from = prefs.getInt("from", -1)
+        val hours = if (from < 0) "all day" else "${clock(from)} to ${clock(prefs.getInt("to", 0))}"
         plan.text = "Plan: ${size(used)} of ${size(limit)} used\n$left\n" +
-            "$length day(s) from ${dayText(prefs.getLong("start", 0L))}"
+            "${prefs.getInt("days", 1)} day(s) from ${dayText(prefs.getLong("start", 0L))}, $hours"
         plan.setTextColor(if (used * 10 >= limit * 8) Color.rgb(229, 57, 53) else ink)
     }
 
     private fun editPlan() {
-        fun field(label: String, value: Int) = EditText(this).apply {
-            hint = label
-            inputType = InputType.TYPE_CLASS_NUMBER
-            if (value > 0) setText(value.toString())
-        }
         val amount = EditText(this).apply {
             hint = "Plan size in GB, for example 1.5"
             inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
             if (prefs.getInt("mb", 0) > 0) setText((prefs.getInt("mb", 0) / 1000.0).toString())
         }
-        val length = field("Number of days (1 to 31)", prefs.getInt("days", 1))
+        val length = EditText(this).apply {
+            hint = "Number of days (1 to 31)"
+            inputType = InputType.TYPE_CLASS_NUMBER
+            setText(prefs.getInt("days", 1).toString())
+        }
+        var from = prefs.getInt("from", -1).let { if (it < 0) 23 * 60 else it }
+        var to = prefs.getInt("to", -1).let { if (it < 0) 6 * 60 else it }
+        fun timeButton(name: String, value: () -> Int, save: (Int) -> Unit) = Button(this).apply {
+            text = "$name: ${clock(value())}"
+            setOnClickListener {
+                TimePickerDialog(this@MainActivity, { _, hour, minute ->
+                    save(hour * 60 + minute)
+                    text = "$name: ${clock(value())}"
+                }, value() / 60, value() % 60, false).show()
+            }
+        }
+        val startButton = timeButton("Start time", { from }, { from = it })
+        val endButton = timeButton("End time", { to }, { to = it })
+        val timed = CheckBox(this).apply {
+            text = "Only count between certain hours"
+            setOnCheckedChangeListener { _, on ->
+                val visible = if (on) View.VISIBLE else View.GONE
+                startButton.visibility = visible
+                endButton.visibility = visible
+            }
+        }
+        startButton.visibility = View.GONE
+        endButton.visibility = View.GONE
+        timed.isChecked = prefs.getInt("from", -1) >= 0
         val start = dayStart(daysAgo)
         val history = planDays.joinToString("\n") { "${it.first}: ${size(it.second)}" }
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(24), dp(8), dp(24), 0)
-            addView(TextView(this@MainActivity).apply { text = "Saving starts the plan on ${dayText(start)}.\n$history" })
+            addView(TextView(this@MainActivity).apply { text = "Saving starts the plan on ${dayText(start)}." })
             addView(amount)
             addView(length)
+            addView(timed)
+            addView(startButton)
+            addView(endButton)
+            addView(TextView(this@MainActivity).apply { text = history })
         }
         AlertDialog.Builder(this)
             .setTitle("Data plan")
@@ -263,16 +315,22 @@ class MainActivity : Activity() {
             .setPositiveButton("Save") { _, _ ->
                 val mb = ((amount.text.toString().toDoubleOrNull() ?: 0.0) * 1000).toInt()
                 val count = (length.text.toString().toIntOrNull() ?: 1).coerceIn(1, 31)
-                if (mb > 0) {
-                    prefs.edit().putInt("mb", mb).putInt("days", count).putLong("start", start).putInt("alerted", 0).apply()
-                    if (Build.VERSION.SDK_INT >= 33) {
-                        requestPermissions(arrayOf("android.permission.POST_NOTIFICATIONS"), 1)
-                    }
-                    AlertJob.schedule(this)
-                    planDays = listOf()
-                    plan.text = "Adding up your plan…"
-                    load()
+                if (mb <= 0) {
+                    Toast.makeText(this, "Not saved. Enter a plan size.", Toast.LENGTH_LONG).show()
+                    return@setPositiveButton
                 }
+                prefs.edit().putInt("mb", mb).putInt("days", count).putLong("start", start)
+                    .putInt("from", if (timed.isChecked) from else -1)
+                    .putInt("to", if (timed.isChecked) to else -1)
+                    .putInt("alerted", 0).apply()
+                if (Build.VERSION.SDK_INT >= 33) {
+                    requestPermissions(arrayOf("android.permission.POST_NOTIFICATIONS"), 1)
+                }
+                AlertJob.schedule(this)
+                planDays = listOf()
+                plan.visibility = View.VISIBLE
+                plan.text = "Adding up your plan…"
+                load()
             }
             .setNeutralButton("Remove plan") { _, _ ->
                 prefs.edit().clear().apply()
