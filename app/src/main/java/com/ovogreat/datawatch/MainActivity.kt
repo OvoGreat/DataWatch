@@ -63,7 +63,7 @@ class MainActivity : Activity() {
             if (lastTime > 0 && now > lastTime) {
                 val down = (rx - lastRx).coerceAtLeast(0) * 1000 / (now - lastTime)
                 val up = (tx - lastTx).coerceAtLeast(0) * 1000 / (now - lastTime)
-                speed.text = "↓ ${size(down)}/s     ↑ ${size(up)}/s"
+                speed.text = "Download: ${size(down)}/s\nUpload: ${size(up)}/s"
             }
             lastRx = rx
             lastTx = tx
@@ -98,6 +98,10 @@ class MainActivity : Activity() {
             background = rounded(card)
         }
         header = label(15f, ink).apply { background = rounded(card) }
+        header.setOnLongClickListener {
+            startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
+            true
+        }
         val list = ListView(this).apply {
             background = rounded(card)
             clipToOutline = true
@@ -146,7 +150,7 @@ class MainActivity : Activity() {
 
     private fun load() {
         if (!hasAccess()) {
-            header.text = "Tap here, then allow Usage access for Data Watch."
+            header.text = "Tap here to allow Usage access.\n\nSwitch greyed out? Press and hold here, tap the three dots, then Allow restricted settings."
             return
         }
         if (loading) return
@@ -236,7 +240,7 @@ class MainActivity : Activity() {
                 addView(line(row.name, 16f))
                 addView(bar, LinearLayout.LayoutParams(-1, -2))
                 addView(line(size(row.today), 13f).apply { setTextColor(grey) })
-                if (row.new > 0) addView(line("▲ ${size(row.new)} since you opened this", 13f).apply {
+                if (row.new > 0) addView(line("Active: ${size(row.new)} since you opened this", 13f).apply {
                     setTextColor(Color.rgb(229, 57, 53))
                 })
             }
