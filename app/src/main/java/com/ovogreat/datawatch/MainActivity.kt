@@ -21,6 +21,7 @@ import android.os.SystemClock
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.text.SpannableString
+import android.text.format.DateFormat
 import android.text.style.RelativeSizeSpan
 import android.view.Gravity
 import android.view.View
@@ -35,6 +36,8 @@ class MainActivity : Activity() {
     private val baseline = HashMap<Int, Long>()
     private var firstLoad = true
     private var loading = false
+    private var daysAgo = 0
+    private lateinit var dayLabel: TextView
     private var rows = listOf<Row>()
     private lateinit var header: TextView
     private val adapter = Rows()
@@ -118,17 +121,55 @@ class MainActivity : Activity() {
         window.statusBarColor = page
         window.navigationBarColor = page
         if (!dark) window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+        dayLabel = label(15f, ink).apply { gravity = Gravity.CENTER }
+        fun dayButton(name: String, step: Int) = label(15f, Color.parseColor("#007AFF")).apply {
+            text = name
+            setOnClickListener { changeDay(step) }
+        }
+        val days = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            background = rounded(card)
+            addView(dayButton("Previous", 1))
+            addView(dayLabel, LinearLayout.LayoutParams(0, -2, 1f))
+            addView(dayButton("Next", -1))
+        }
+        dayLabel.text = dayName()
         setContentView(LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             fitsSystemWindows = true
             setBackgroundColor(page)
             setPadding(dp(16), 0, dp(16), dp(16))
             addView(title)
-            for (view in listOf(speed, header)) {
+            for (view in listOf(speed, days, header)) {
                 addView(view, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) })
             }
             addView(list, LinearLayout.LayoutParams(-1, 0, 1f))
         })
+    }
+
+    private fun dayStart(back: Int) = Calendar.getInstance().apply {
+        add(Calendar.DAY_OF_YEAR, -back)
+        set(Calendar.HOUR_OF_DAY, 0)
+        set(Calendar.MINUTE, 0)
+        set(Calendar.SECOND, 0)
+        set(Calendar.MILLISECOND, 0)
+    }.timeInMillis
+
+    private fun dayName() = when (daysAgo) {
+        0 -> "Today"
+        1 -> "Yesterday"
+        else -> DateFormat.format("EEE, d MMM", dayStart(daysAgo)).toString()
+    }
+
+    private fun changeDay(step: Int) {
+        val next = (daysAgo + step).coerceIn(0, 89)
+        if (next == daysAgo) return
+        daysAgo = next
+        dayLabel.text = dayName()
+        rows = listOf()
+        adapter.notifyDataSetChanged()
+        header.text = "Loading…"
+        load()
     }
 
     override fun onResume() {
@@ -155,27 +196,28 @@ class MainActivity : Activity() {
         }
         if (loading) return
         loading = true
+        val day = daysAgo
         thread {
-            val result = runCatching { read() }
+            val result = runCatching { read(day) }
             runOnUiThread {
                 loading = false
+                if (day != daysAgo) {
+                    load()
+                    return@runOnUiThread
+                }
                 result.onSuccess { show(it) }
                     .onFailure { header.text = "Could not read data use: ${it.message}" }
             }
         }
     }
 
-    private fun read(): List<Row> {
-        val start = Calendar.getInstance().apply {
-            set(Calendar.HOUR_OF_DAY, 0)
-            set(Calendar.MINUTE, 0)
-            set(Calendar.SECOND, 0)
-            set(Calendar.MILLISECOND, 0)
-        }.timeInMillis
+    private fun read(day: Int): List<Row> {
+        val start = dayStart(day)
+        val end = if (day == 0) System.currentTimeMillis() else dayStart(day - 1)
         val totals = HashMap<Int, Long>()
         @Suppress("DEPRECATION")
         val stats = getSystemService(NetworkStatsManager::class.java).querySummary(
-            ConnectivityManager.TYPE_MOBILE, null, start, System.currentTimeMillis()
+            ConnectivityManager.TYPE_MOBILE, null, start, end
         )
         val bucket = NetworkStats.Bucket()
         while (stats.hasNextBucket()) {
@@ -184,7 +226,7 @@ class MainActivity : Activity() {
         }
         stats.close()
 
-        if (firstLoad) {
+        if (firstLoad && day == 0) {
             baseline.putAll(totals)
             firstLoad = false
         }
@@ -198,14 +240,15 @@ class MainActivity : Activity() {
                 ).toString()
                 else -> "Android system"
             }
-            Row(name, pkg, bytes, (bytes - (baseline[uid] ?: 0L)).coerceAtLeast(0L))
+            val new = if (day == 0 && !firstLoad) (bytes - (baseline[uid] ?: 0L)).coerceAtLeast(0L) else 0L
+            Row(name, pkg, bytes, new)
         }.sortedWith(compareByDescending<Row> { it.new }.thenByDescending { it.today })
     }
 
     private fun show(data: List<Row>) {
         rows = data
         val total = data.sumOf { it.today }
-        val title = "Mobile data used today\n"
+        val title = "Mobile data used\n"
         val amount = size(total)
         header.text = SpannableString("$title$amount\nTap an app to manage it").apply {
             setSpan(RelativeSizeSpan(2.2f), title.length, title.length + amount.length, 0)
