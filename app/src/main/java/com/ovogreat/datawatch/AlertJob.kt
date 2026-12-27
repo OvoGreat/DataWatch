@@ -13,6 +13,7 @@ import android.app.usage.NetworkStatsManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
 import android.net.ConnectivityManager
 import java.util.Calendar
 import kotlin.concurrent.thread
@@ -31,20 +32,24 @@ class AlertJob : JobService() {
     private fun check() {
         val prefs = getSharedPreferences("plan", MODE_PRIVATE)
         val limit = prefs.getInt("mb", 0) * 1_000_000L
-        val start = prefs.getLong("start", 0L)
         val now = System.currentTimeMillis()
-        if (limit == 0L || now >= planEnd(start, prefs.getInt("days", 1))) return
+        val windows = windows(prefs)
+        if (limit == 0L || windows.isEmpty() || now >= windows.last().second) return
 
         var used = 0L
-        @Suppress("DEPRECATION")
-        val stats = getSystemService(NetworkStatsManager::class.java)
-            .querySummary(ConnectivityManager.TYPE_MOBILE, null, start, now)
+        val manager2 = getSystemService(NetworkStatsManager::class.java)
         val bucket = NetworkStats.Bucket()
-        while (stats.hasNextBucket()) {
-            stats.getNextBucket(bucket)
-            used += bucket.rxBytes + bucket.txBytes
+        for ((from, to) in windows.filter { it.first < now }) {
+            @Suppress("DEPRECATION")
+            val stats = manager2.querySummary(
+                ConnectivityManager.TYPE_MOBILE, null, from, minOf(to, now)
+            )
+            while (stats.hasNextBucket()) {
+                stats.getNextBucket(bucket)
+                used += bucket.rxBytes + bucket.txBytes
+            }
+            stats.close()
         }
-        stats.close()
 
         val level = when {
             used >= limit -> 100
@@ -76,10 +81,22 @@ class AlertJob : JobService() {
     }
 
     companion object {
-        fun planEnd(start: Long, days: Int) = Calendar.getInstance().apply {
-            timeInMillis = start
-            add(Calendar.DAY_OF_YEAR, days)
-        }.timeInMillis
+        /** The time periods a plan counts, one for each of its days. */
+        fun windows(prefs: SharedPreferences): List<Pair<Long, Long>> {
+            val first = prefs.getLong("start", 0L)
+            val from = prefs.getInt("from", -1)
+            val to = prefs.getInt("to", -1)
+            return (0 until prefs.getInt("days", 0)).map { i ->
+                fun at(day: Int, minutes: Int) = Calendar.getInstance().apply {
+                    timeInMillis = first
+                    add(Calendar.DAY_OF_YEAR, day)
+                    set(Calendar.HOUR_OF_DAY, minutes / 60)
+                    set(Calendar.MINUTE, minutes % 60)
+                }.timeInMillis
+                if (from < 0) at(i, 0) to at(i + 1, 0)
+                else at(i, from) to at(if (to <= from) i + 1 else i, to)
+            }
+        }
 
         fun schedule(context: Context) {
             val scheduler = context.getSystemService(JobScheduler::class.java)
