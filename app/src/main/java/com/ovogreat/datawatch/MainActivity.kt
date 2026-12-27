@@ -1,6 +1,8 @@
 package com.ovogreat.datawatch
 
 import android.app.Activity
+import android.app.AlertDialog
+import android.text.InputType
 import android.app.AppOpsManager
 import android.app.usage.NetworkStats
 import android.app.usage.NetworkStatsManager
@@ -8,6 +10,7 @@ import android.content.Intent
 import android.net.ConnectivityManager
 import android.net.Uri
 import android.os.Bundle
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.Process
@@ -37,6 +40,9 @@ class MainActivity : Activity() {
     private var firstLoad = true
     private var loading = false
     private var daysAgo = 0
+    private lateinit var plan: TextView
+    private var planDays = listOf<Pair<String, Long>>()
+    private val prefs by lazy { getSharedPreferences("plan", MODE_PRIVATE) }
     private lateinit var dayLabel: TextView
     private var rows = listOf<Row>()
     private lateinit var header: TextView
@@ -105,6 +111,11 @@ class MainActivity : Activity() {
             startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
             true
         }
+        plan = label(15f, ink).apply {
+            background = rounded(card)
+            text = "Tap to set a data plan"
+            setOnClickListener { editPlan() }
+        }
         val list = ListView(this).apply {
             background = rounded(card)
             clipToOutline = true
@@ -140,7 +151,7 @@ class MainActivity : Activity() {
             setBackgroundColor(page)
             setPadding(dp(16), 0, dp(16), dp(16))
             addView(title)
-            for (view in listOf(speed, days, header)) {
+            for (view in listOf(speed, days, header, plan)) {
                 addView(view, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) })
             }
             addView(list, LinearLayout.LayoutParams(-1, 0, 1f))
@@ -175,6 +186,7 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         handler.post(refresh)
+        if (prefs.getInt("mb", 0) > 0) AlertJob.schedule(this)
         lastTime = 0L
         handler.post(ticker)
     }
@@ -189,6 +201,89 @@ class MainActivity : Activity() {
         AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), packageName
     ) == AppOpsManager.MODE_ALLOWED
 
+    private fun dayText(time: Long) = DateFormat.format("EEE, d MMM", time).toString()
+
+    private fun readPlan(): List<Pair<String, Long>> {
+        val first = prefs.getLong("start", 0L)
+        val length = prefs.getInt("days", 0)
+        if (length == 0) return listOf()
+        return (89 downTo 0).filter { dayStart(it) >= first }.take(length).map { back ->
+            val end = if (back == 0) System.currentTimeMillis() else dayStart(back - 1)
+            dayText(dayStart(back)) to usage(dayStart(back), end).values.sum()
+        }
+    }
+
+    private fun showPlan() {
+        val limit = prefs.getInt("mb", 0) * 1_000_000L
+        if (limit == 0L) {
+            plan.text = "Tap to set a data plan"
+            plan.setTextColor(ink)
+            return
+        }
+        val used = planDays.sumOf { it.second }
+        val start = prefs.getLong("start", 0L)
+        val ended = System.currentTimeMillis() >= AlertJob.planEnd(start, prefs.getInt("days", 1))
+        val daysLeft = (prefs.getInt("days", 1) - planDays.size + 1).coerceAtLeast(1)
+        val left = when {
+            used > limit -> "${size(used - limit)} over your plan"
+            ended -> "Plan period ended with ${size(limit - used)} unused"
+            daysLeft > 1 -> "${size(limit - used)} left, about ${size((limit - used) / daysLeft)} a day"
+            else -> "${size(limit - used)} left for today"
+        }
+        val length = prefs.getInt("days", 1)
+        plan.text = "Plan: ${size(used)} of ${size(limit)} used\n$left\n" +
+            "$length day(s) from ${dayText(prefs.getLong("start", 0L))}"
+        plan.setTextColor(if (used * 10 >= limit * 8) Color.rgb(229, 57, 53) else ink)
+    }
+
+    private fun editPlan() {
+        fun field(label: String, value: Int) = EditText(this).apply {
+            hint = label
+            inputType = InputType.TYPE_CLASS_NUMBER
+            if (value > 0) setText(value.toString())
+        }
+        val amount = EditText(this).apply {
+            hint = "Plan size in GB, for example 1.5"
+            inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+            if (prefs.getInt("mb", 0) > 0) setText((prefs.getInt("mb", 0) / 1000.0).toString())
+        }
+        val length = field("Number of days (1 to 31)", prefs.getInt("days", 1))
+        val start = dayStart(daysAgo)
+        val history = planDays.joinToString("\n") { "${it.first}: ${size(it.second)}" }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(24), dp(8), dp(24), 0)
+            addView(TextView(this@MainActivity).apply { text = "Saving starts the plan on ${dayText(start)}.\n$history" })
+            addView(amount)
+            addView(length)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Data plan")
+            .setView(ScrollView(this).apply { addView(box) })
+            .setPositiveButton("Save") { _, _ ->
+                val mb = ((amount.text.toString().toDoubleOrNull() ?: 0.0) * 1000).toInt()
+                val count = (length.text.toString().toIntOrNull() ?: 1).coerceIn(1, 31)
+                if (mb > 0) {
+                    prefs.edit().putInt("mb", mb).putInt("days", count).putLong("start", start).putInt("alerted", 0).apply()
+                    if (Build.VERSION.SDK_INT >= 33) {
+                        requestPermissions(arrayOf("android.permission.POST_NOTIFICATIONS"), 1)
+                    }
+                    AlertJob.schedule(this)
+                    planDays = listOf()
+                    plan.text = "Adding up your plan…"
+                    load()
+                }
+            }
+            .setNeutralButton("Remove plan") { _, _ ->
+                prefs.edit().clear().apply()
+                AlertJob.cancel(this)
+                planDays = listOf()
+                showPlan()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
     private fun load() {
         if (!hasAccess()) {
             header.text = "Tap here to allow Usage access.\n\nSwitch greyed out? Press and hold here, tap the three dots, then Allow restricted settings."
@@ -198,22 +293,24 @@ class MainActivity : Activity() {
         loading = true
         val day = daysAgo
         thread {
-            val result = runCatching { read(day) }
+            val result = runCatching { read(day) to readPlan() }
             runOnUiThread {
                 loading = false
                 if (day != daysAgo) {
                     load()
                     return@runOnUiThread
                 }
-                result.onSuccess { show(it) }
+                result.onSuccess {
+                    planDays = it.second
+                    showPlan()
+                    show(it.first)
+                }
                     .onFailure { header.text = "Could not read data use: ${it.message}" }
             }
         }
     }
 
-    private fun read(day: Int): List<Row> {
-        val start = dayStart(day)
-        val end = if (day == 0) System.currentTimeMillis() else dayStart(day - 1)
+    private fun usage(start: Long, end: Long): HashMap<Int, Long> {
         val totals = HashMap<Int, Long>()
         @Suppress("DEPRECATION")
         val stats = getSystemService(NetworkStatsManager::class.java).querySummary(
@@ -225,6 +322,13 @@ class MainActivity : Activity() {
             totals.merge(bucket.uid, bucket.rxBytes + bucket.txBytes, Long::plus)
         }
         stats.close()
+        return totals
+    }
+
+    private fun read(day: Int): List<Row> {
+        val start = dayStart(day)
+        val end = if (day == 0) System.currentTimeMillis() else dayStart(day - 1)
+        val totals = usage(start, end)
 
         if (firstLoad && day == 0) {
             baseline.putAll(totals)
@@ -246,7 +350,7 @@ class MainActivity : Activity() {
     }
 
     private fun show(data: List<Row>) {
-        rows = data
+        rows = data.filter { it.today >= 100_000 || it.new > 0 }
         val total = data.sumOf { it.today }
         val title = "Mobile data used\n"
         val amount = size(total)
